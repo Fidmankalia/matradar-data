@@ -1,7 +1,7 @@
 # Matradar data
 
-Every week this repository's GitHub Action downloads OpenStreetMap from
-[Geofabrik](https://download.geofabrik.de/), keeps only food places (restaurants, cafés,
+Every week this repository's GitHub Action streams the OpenStreetMap planet file from
+[planet.openstreetmap.org](https://planet.openstreetmap.org/), keeps only food places (restaurants, cafés,
 fast food, bars, pubs, bakeries and food shops) and cuts them into 0.25° tiles that the
 [Matradar](https://github.com/Fidmankalia) app downloads around the user. No server
 computes anything – the app just fetches a few small files.
@@ -33,8 +33,8 @@ A missing tile means no food places there. `manifest.json` holds the build date.
 
 ## Running it
 
-Actions → **Build tiles** → *Run workflow*. Leave *regions* empty for the whole world, or
-try one Geofabrik region such as `europe/sweden` with *upload* off – the tiles are then
+Actions → **Build tiles** → *Run workflow*. Leave *source* empty for the whole planet, or
+try one extract such as `https://download.openstreetmap.fr/extracts/europe/sweden-latest.osm.pbf` with *upload* off – the tiles are then
 kept as a downloadable artifact instead.
 
 Secrets: `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` (Cloudflare R2,

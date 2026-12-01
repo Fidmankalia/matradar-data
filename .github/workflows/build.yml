@@ -1,14 +1,16 @@
 name: Build tiles
 
-# Every Monday night: download OpenStreetMap from Geofabrik, keep only food places,
-# cut them into 0.25 degree tiles and upload the tiles to Cloudflare R2.
+# Every Thursday night: stream the whole OpenStreetMap planet (about 95 GB, from the
+# official mirror on Amazon S3) straight through osmium - it never has to fit on the
+# runner's disk - keep only food places, cut them into 0.25 degree tiles and upload the
+# tiles to Cloudflare R2. The planet file is published weekly; Thursday catches the new one.
 on:
   schedule:
-    - cron: '0 2 * * 1'
+    - cron: '0 1 * * 4'
   workflow_dispatch:
     inputs:
-      regions:
-        description: 'Geofabrik regions separated by spaces, e.g. "europe/sweden" (empty = the whole world)'
+      source:
+        description: 'OSM .pbf to read (empty = the whole planet). Test e.g. https://download.openstreetmap.fr/extracts/europe/sweden-latest.osm.pbf'
         default: ''
       upload:
         description: 'Upload to Cloudflare R2'
@@ -23,87 +25,74 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  WORLD: africa antarctica asia australia-oceania central-america europe north-america south-america russia
+  PLANET: https://planet.openstreetmap.org/pbf/planet-latest.osm.pbf
 
 jobs:
-  plan:
+  build:
     runs-on: ubuntu-latest
-    outputs:
-      regions: ${{ steps.list.outputs.regions }}
-      names: ${{ steps.list.outputs.names }}
-    steps:
-      - id: list
-        env:
-          CHOSEN: ${{ inputs.regions }}
-        run: |
-          regions="${CHOSEN:-$WORLD}"
-          echo "regions=$(printf '%s\n' $regions | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
-          echo "names=$regions" >> "$GITHUB_OUTPUT"
-
-  extract:
-    needs: plan
-    runs-on: ubuntu-latest
-    timeout-minutes: 300
-    strategy:
-      fail-fast: true
-      matrix:
-        region: ${{ fromJson(needs.plan.outputs.regions) }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Free disk space (Europe and Asia are 15-35 GB)
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
-            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift
-          df -h / /mnt
-
-      - name: Install osmium
-        run: sudo apt-get update -q && sudo apt-get install -y -q osmium-tool
-
-      - name: Download
-        run: |
-          echo "NAME=$(echo '${{ matrix.region }}' | tr / -)" >> "$GITHUB_ENV"
-          curl -fsSL --retry 5 --retry-delay 30 -o in.osm.pbf \
-            "https://download.geofabrik.de/${{ matrix.region }}-latest.osm.pbf"
-          ls -lh in.osm.pbf
-
-      - name: Keep only food places
-        run: |
-          osmium tags-filter in.osm.pbf \
-            nwr/amenity=restaurant,cafe,fast_food,bar,pub \
-            nwr/shop=bakery,supermarket,convenience,grocery,greengrocer,butcher,seafood,deli,health_food \
-            -o food.osm.pbf
-          rm in.osm.pbf
-          osmium export food.osm.pbf -f geojsonseq -a type,id -o food.geojsonseq
-          python3 scripts/extract.py < food.geojsonseq | gzip > "$NAME.tsv.gz"
-          ls -lh "$NAME.tsv.gz"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: part-${{ env.NAME }}
-          path: ${{ env.NAME }}.tsv.gz
-          retention-days: 3
-          compression-level: 0
-
-  merge:
-    needs: [plan, extract]
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 340
     env:
+      SOURCE: ${{ inputs.source }}
       R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
       UPLOAD: ${{ github.event_name == 'schedule' || inputs.upload }}
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: part-*
-          merge-multiple: true
-          path: parts
+      - name: Install osmium
+        run: sudo apt-get update -q && sudo apt-get install -y -q osmium-tool
+
+      - name: Pick the source
+        run: |
+          src="${SOURCE:-$PLANET}"
+          # Resolve redirects once, so all three passes read the very same file.
+          url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$src")
+          echo "URL=$url" >> "$GITHUB_ENV"
+          echo "Reading $url"
+          curl -fsSLI "$url" | grep -i content-length || true
+
+      - name: Pass 1 - food places
+        run: |
+          curl -fsSL --retry 3 "$URL" | osmium tags-filter -F pbf - -R \
+            nwr/amenity=restaurant,cafe,fast_food,bar,pub \
+            nwr/shop=bakery,supermarket,convenience,grocery,greengrocer,butcher,seafood,deli,health_food \
+            -o pass1.osm.pbf
+          osmium fileinfo -e pass1.osm.pbf | grep -E 'Number of (nodes|ways|relations)'
+          osmium cat pass1.osm.pbf -f opl | python3 scripts/needs.py > ids2.txt
+
+      - name: Pass 2 - nodes of buildings, member ways of relations
+        run: |
+          set +e
+          curl -fsSL --retry 3 "$URL" | osmium getid -F pbf - -i ids2.txt -o pass2.osm.pbf
+          st=("${PIPESTATUS[@]}")
+          set -e
+          # getid exits 1 when some ids are missing (deleted objects) - fine; curl must succeed.
+          [ "${st[0]}" = 0 ] && [ "${st[1]}" -le 1 ]
+          osmium cat pass2.osm.pbf -t way -f opl | python3 scripts/needs.py > ids3.txt
+
+      - name: Pass 3 - nodes of those member ways
+        run: |
+          if [ -s ids3.txt ]; then
+            set +e
+            curl -fsSL --retry 3 "$URL" | osmium getid -F pbf - -i ids3.txt -o pass3.osm.pbf
+            st=("${PIPESTATUS[@]}")
+            set -e
+            # getid exits 1 when some ids are missing (deleted objects) - fine; curl must succeed.
+            [ "${st[0]}" = 0 ] && [ "${st[1]}" -le 1 ]
+          else
+            osmium cat pass1.osm.pbf -t relation -o pass3.osm.pbf
+          fi
+
+      - name: Places with coordinates
+        run: |
+          osmium merge pass1.osm.pbf pass2.osm.pbf pass3.osm.pbf -o all.osm.pbf
+          osmium export all.osm.pbf -f geojsonseq -a type,id -o food.geojsonseq
+          mkdir parts
+          python3 scripts/extract.py < food.geojsonseq | gzip > parts/world.tsv.gz
+          ls -lh parts
 
       - name: Cut into tiles
         run: |
-          python3 scripts/merge.py parts out ${{ needs.plan.outputs.names }}
+          python3 scripts/merge.py parts out "$URL"
           du -sh out
           find out/t -type f | wc -l
 

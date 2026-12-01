@@ -15,8 +15,8 @@ def main():
             continue
         for field in line.split(' '):
             if kind == 'w' and field.startswith('N'):
-                # N12,13,14
-                want.update('n' + ref for ref in field[1:].strip().split(',') if ref)
+                # Nn12,n13,n14 - OPL refs already carry the n prefix
+                want.update(ref for ref in field[1:].strip().split(',') if ref)
             elif kind == 'r' and field.startswith('M'):
                 # Mw12@outer,n13@,r14@
                 for member in field[1:].strip().split(','):
